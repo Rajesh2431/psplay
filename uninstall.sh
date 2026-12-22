@@ -33,7 +33,7 @@ while IFS= read -r entry; do
         grep -vF "$RC_MARK" "$rc" > "$rc.psplay-tmp" && cat "$rc.psplay-tmp" > "$rc" && rm -f "$rc.psplay-tmp"
         echo "removed PATH line from $rc (backup kept)"
       fi ;;
-    "$HOME"/*)
+    "$HOME"/*|"$DATA_HOME"/*)
       [ -e "$entry" ] || continue
       # the launcher is only removed if it is still ours (someone may have replaced it)
       if [ "$entry" = "$HOME/.local/bin/psplay" ] && ! grep -q 'PSPLAY-LAUNCHER' "$entry"; then

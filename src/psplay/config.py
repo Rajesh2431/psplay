@@ -72,6 +72,10 @@ class Paths:
 
 PATHS = Paths()
 
+CHOICES = {"strategy": ("default", "quality", "performance"), "backend": ("mpv", "ffplay")}
+RANGES = {"volume": (0, 150), "audio_delay_ms": (0, 1000), "audio_latency_ms": (1, 1000),
+          "reconnect_timeout_s": (1, 86400)}
+
 
 @dataclass
 class Config:
@@ -97,8 +101,24 @@ class Config:
         except (OSError, ValueError) as exc:
             log.warning("Ignoring unreadable config %s: %s", PATHS.config_file, exc)
             return cls()
-        known = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
-        return cls(**known)
+        if not isinstance(raw, dict):
+            log.warning("Ignoring config %s: not a JSON object", PATHS.config_file)
+            return cls()
+        cfg = cls()
+        for k, v in raw.items():
+            if k not in cls.__dataclass_fields__:
+                continue
+            default = getattr(cfg, k)
+            valid = v is None or isinstance(v, str) if k == "preferred_device" else type(v) is type(default)
+            if k in CHOICES:
+                valid = valid and v in CHOICES[k]
+            if k in RANGES:
+                valid = valid and RANGES[k][0] <= v <= RANGES[k][1]
+            if valid:
+                setattr(cfg, k, v)
+            else:
+                log.warning("Ignoring invalid config value %s=%r", k, v)
+        return cfg
 
     def save(self) -> None:
         PATHS.config.mkdir(parents=True, exist_ok=True)

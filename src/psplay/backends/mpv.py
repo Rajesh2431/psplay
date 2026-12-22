@@ -40,6 +40,8 @@ class IPC:
         self._pending: list[dict] = []
 
     def connect(self, timeout: float = 10.0, alive=lambda: True) -> bool:
+        self.close()
+        self.buf, self.events, self._pending = b"", [], []   # nothing from a previous player may leak in
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and alive():
             try:
@@ -160,7 +162,10 @@ class MpvPlayer:
             *(["--hwdec-codecs=all"] if self.hwdec != "no" else []),
             f"--screenshot-directory={self.screenshot_dir}",
             "--fullscreen" if self.fullscreen else "--no-fullscreen",
-            "--terminal=no" if not self.debug else "--msg-level=all=v",
+            # --log-file always logs at debug level (tens of MB per session), so it is only used with
+            # --debug; otherwise start() redirects mpv's terminal output to the log.
+            *(["--msg-level=all=v", f"--log-file={PATHS.state / 'mpv.log'}"] if self.debug else
+              ["--terminal=yes", "--input-terminal=no", "--msg-color=no", "--msg-level=all=v,statusline=no"]),
         ]
         if self.vulkan_device:
             a += ["--gpu-api=vulkan", "--gpu-context=waylandvk", f"--vulkan-device={self.vulkan_device}"]
@@ -168,7 +173,6 @@ class MpvPlayer:
             a += [f"--fs-screen-name={self.monitor}", f"--screen-name={self.monitor}"]
         if not self.fullscreen:
             a += ["--autofit=70%", "--border=yes"]
-        a.append(f"--log-file={PATHS.state / 'mpv.log'}")
         return a
 
     def start(self) -> None:
@@ -176,9 +180,17 @@ class MpvPlayer:
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
         cmd = self.args()
         log.info("starting mpv: %s", cmd)
+        # keep the previous output when restarting after a crash
+        mode = "ab" if self.started_at else "wb"
         self.started_at = time.monotonic()
-        self.proc = subprocess.Popen(cmd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL if not self.debug else None, preexec_fn=_set_pdeathsig)
+        if self.debug:
+            self.proc = subprocess.Popen(cmd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         preexec_fn=_set_pdeathsig)
+        else:
+            PATHS.state.mkdir(parents=True, exist_ok=True)
+            with open(PATHS.state / "mpv.log", mode) as out:
+                self.proc = subprocess.Popen(cmd, env=self.env, stdin=subprocess.DEVNULL, stdout=out,
+                                             stderr=subprocess.STDOUT, preexec_fn=_set_pdeathsig)
         if not self.ipc.connect(10, lambda: self.alive):
             raise RuntimeError("mpv did not start (see ~/.local/state/psplay/mpv.log)")
 

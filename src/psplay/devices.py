@@ -27,6 +27,8 @@ V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 V4L2_FRMSIZE_TYPE_DISCRETE = 1
 V4L2_FRMIVAL_TYPE_DISCRETE = 1
 
+PERMISSION_DENIED = "permission denied"
+
 # Vendors that only make capture hardware (positive hint, never required).
 CAPTURE_VENDORS = {
     "534d": "MacroSilicon", "345f": "MacroSilicon (MS2130)", "0fd9": "Elgato",
@@ -111,7 +113,12 @@ class CaptureDevice:
 
     @property
     def primary(self) -> VideoNode:
-        return next(n for n in self.nodes if n.capture)
+        return next((n for n in self.nodes if n.capture), self.nodes[0])
+
+    @property
+    def usable(self) -> bool:
+        """False when no node could be opened as a capture node (e.g. permission denied)."""
+        return any(n.capture for n in self.nodes)
 
     @property
     def stable_id(self) -> str:
@@ -221,7 +228,7 @@ def probe_node(name: str) -> VideoNode:
     try:
         fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
     except OSError as exc:
-        vn.error = "permission denied" if exc.errno in (errno.EACCES, errno.EPERM) else exc.strerror
+        vn.error = PERMISSION_DENIED if exc.errno in (errno.EACCES, errno.EPERM) else exc.strerror
         # fall back to sysfs name so we can still report it
         try:
             vn.card = (SYS_V4L / name / "name").read_text().strip()
@@ -317,7 +324,8 @@ def score_device(usb: UsbInfo | None, nodes: list[VideoNode]) -> tuple[int, list
 def discover() -> list[CaptureDevice]:
     """Return all physical video-capture devices, best capture-card first."""
     try:
-        names = sorted(p.name for p in SYS_V4L.iterdir() if p.name.startswith("video"))
+        names = sorted((p.name for p in SYS_V4L.iterdir() if p.name.startswith("video")),
+                       key=lambda n: (len(n), n))   # video2 before video10
     except OSError:
         return []
     groups: dict[str, tuple[UsbInfo | None, list[VideoNode]]] = {}
@@ -331,7 +339,8 @@ def discover() -> list[CaptureDevice]:
         log.debug("node %s card=%r capture=%s meta=%s modes=%d err=%s", vn.node, vn.card, vn.capture, vn.metadata_only, len(vn.modes), vn.error)
     devices = []
     for usb, nodes in groups.values():
-        if not any(n.capture for n in nodes):
+        # keep devices we may not open, so the user is told about permissions instead of "no card"
+        if not any(n.capture or n.error == PERMISSION_DENIED for n in nodes):
             continue
         score, why = score_device(usb, nodes)
         devices.append(CaptureDevice(usb, nodes, score, why))
@@ -341,6 +350,13 @@ def discover() -> list[CaptureDevice]:
 
 def capture_cards() -> list[CaptureDevice]:
     return [d for d in discover() if d.is_capture_card]
+
+
+def find_again(dev: CaptureDevice) -> CaptureDevice | None:
+    """The same physical card as it is attached now; its USB port and /dev/videoN may have changed."""
+    same = [d for d in discover() if d.usable and d.stable_id == dev.stable_id]
+    # identical cards often have no serial number: prefer the one on the original port
+    return next((d for d in same if d.location_id == dev.location_id), same[0] if same else None)
 
 
 def device_present(dev: CaptureDevice) -> bool:

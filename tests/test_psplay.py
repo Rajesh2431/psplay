@@ -361,6 +361,14 @@ class ConfigTests(unittest.TestCase):
         config.PATHS.config_file.write_text("{nope")
         self.assertEqual(config.Config.load().volume, 100)
 
+    def test_invalid_values_are_ignored_individually(self):
+        config.PATHS.config.mkdir(parents=True, exist_ok=True)
+        config.PATHS.config_file.write_text('{"volume": "loud", "backend": "vlc", "audio_delay_ms": 40}')
+        c = config.Config.load()
+        self.assertEqual((c.volume, c.backend, c.audio_delay_ms), (100, "mpv", 40))
+        config.PATHS.config_file.write_text("[]")
+        self.assertEqual(config.Config.load().volume, 100)
+
     def test_term_without_color(self):
         t = config.Term(color=False)
         self.assertEqual(t._c("32", "x"), "x")
@@ -452,6 +460,134 @@ class QuitRaceTests(unittest.TestCase):
             self.assertEqual(s.run(), 1)
 
 
+class ReconnectTests(unittest.TestCase):
+    """Replug, failed-state recovery and restart races."""
+
+    def setUp(self):
+        config.PATHS.ensure()
+        s = self.s = session.Session(session.Options(no_audio=True), config.Config(), config.Term(color=False))
+        self.old, self.new = card_device(port="1-1"), card_device(port="1-2")
+        self.new.nodes[0].node = "/dev/video4"
+        s.dev = self.old
+        s.player = mock.Mock(alive=True)
+        s.player.name = "mpv"
+        s.player.proc.pid = 1
+        s.player.ipc.get.return_value = None
+        self.attached = [self.new]
+        for p in (mock.patch.object(devices, "discover", lambda: self.attached),
+                  mock.patch.object(devices, "device_present", lambda d: d in self.attached),
+                  mock.patch.object(session.time, "sleep"), mock.patch("builtins.print"),
+                  mock.patch.object(s, "select_mode")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def started(self):
+        return mock.patch.object(self.s, "start_pipeline", side_effect=lambda: setattr(self.s, "state", "playing"))
+
+    def test_resumes_on_another_port_and_node(self):
+        self.s.enter_waiting()
+        with self.started() as start:
+            self.s.periodic(time.monotonic())
+        start.assert_called_once()
+        self.assertIs(self.s.dev, self.new)
+        self.assertEqual(self.s.state, "playing")
+
+    def test_original_port_preferred_among_identical_cards(self):
+        self.attached = [self.new, self.old]
+        self.assertIs(devices.find_again(self.old), self.old)
+
+    def test_deadline_survives_failed_reconnects(self):
+        self.s.enter_waiting()
+        self.s.select_mode.side_effect = session.Fatal("gone", kind="disconnected")
+        began = self.s.wait_started
+        self.s.periodic(time.monotonic())
+        self.assertEqual((self.s.state, self.s.wait_started), ("waiting", began))
+        with self.assertRaises(session.Fatal):
+            self.s.periodic(began + self.s.cfg.reconnect_timeout_s + 1)
+
+    def test_disconnect_during_restart_waits_instead_of_failing(self):
+        self.s.state = "playing"
+        self.s.select_mode.side_effect = session.Fatal("gone", kind="disconnected")
+        self.s.restart_pipeline("stream error")
+        self.assertEqual(self.s.state, "waiting")
+
+    def test_failed_state_retries_and_notices_unplug(self):
+        self.s.dev = self.new
+        self.s.enter_failed("x")
+        with self.started() as start:
+            self.s.periodic(self.s.failed_since + 5)
+            start.assert_not_called()
+            self.s.periodic(self.s.failed_since + 11)
+            start.assert_called_once()
+        self.s.enter_failed("x")
+        self.attached = []
+        self.s.periodic(time.monotonic())
+        self.assertEqual(self.s.state, "waiting")
+
+    def test_quit_during_restart_is_not_an_error(self):
+        self.s.state = "playing"
+        with mock.patch.object(self.s, "start_pipeline", side_effect=ConnectionError("closed")):
+            self.s.restart_pipeline("manual")
+        self.assertEqual(self.s.state, "playing")   # main_loop sees the exited player and returns 0
+
+    def test_restart_limit(self):
+        self.s.dev = self.new
+        self.s.restart_times = [time.monotonic()] * 5
+        with self.started() as start:
+            self.s.restart_pipeline("stall")
+        start.assert_not_called()
+        self.assertEqual(self.s.state, "failed")
+
+    def test_backlog_never_pushes_a_playing_session_into_failed(self):
+        self.s.state = "playing"
+        self.s.restart_times = [time.monotonic()] * 5
+        with mock.patch.object(self.s.guard, "evaluate", return_value="restart"):
+            self.s.check_latency()
+        self.assertEqual(self.s.state, "playing")
+
+    def test_ffplay_waits_for_the_card_without_a_process(self):
+        self.s.player = mock.Mock(alive=False, proc=None, ipc=None)
+        self.s.player.name = "ffplay"
+        self.s.state = "waiting"
+        with mock.patch.object(self.s, "periodic", side_effect=lambda now: setattr(self.s, "stop_requested", True)) as per:
+            self.assertEqual(self.s.main_loop(), 0)
+        per.assert_called_once()
+
+    def test_audio_failures_reset_and_retry_slowly(self):
+        s = self.s
+        s.dev, s.state = self.new, "playing"
+        s.source = mock.Mock()
+        s.loop = mock.Mock(alive=False)
+        now = time.monotonic()
+        s.last_progress = (now + 1000, None)
+        for i in range(8):
+            s.periodic(now + i)
+        self.assertEqual(s.loop.start.call_count, 6)
+        s.periodic(now + 40)
+        self.assertEqual(s.loop.start.call_count, 7)
+        s.loop.alive = True
+        s.periodic(now + 120)
+        self.assertEqual(s.loop_failures, 0)
+
+
+class PermissionTests(unittest.TestCase):
+    def test_unopenable_card_is_reported_not_hidden(self):
+        vn = VideoNode("/dev/video2", "/dev/video2", "", "USB3. 0 capture", "", False, False, error=devices.PERMISSION_DENIED)
+        entry = mock.Mock()
+        entry.name = "video2"
+        with mock.patch.object(devices, "SYS_V4L") as sysfs, mock.patch.object(devices, "probe_node", return_value=vn), \
+                mock.patch.object(devices, "usb_device_dir", return_value=Path("/sys/fake/1-1")), \
+                mock.patch.object(devices, "usb_info", return_value=usb()):
+            sysfs.iterdir.return_value = [entry]
+            cards = devices.capture_cards()
+            self.assertIsNone(devices.find_again(cards[0]))   # not usable for reconnecting
+        self.assertEqual(cards[0].primary.error, devices.PERMISSION_DENIED)
+        s = session.Session(session.Options(), config.Config(), config.Term(color=False))
+        with mock.patch.object(session, "choose_device", return_value=cards[0]), mock.patch("builtins.print"), \
+                self.assertRaisesRegex(session.Fatal, "Permission denied"):
+            s._run()
+
+
 class LatencyGuardTests(unittest.TestCase):
     """Numbers taken from real MS2109 measurements (1080p30: floor ~40 ms, stuck frame +32 ms)."""
 
@@ -490,6 +626,22 @@ class LatencyGuardTests(unittest.TestCase):
                 actions.append(a)
                 g.last_action = -1e9   # skip cooldown for the test
         self.assertEqual(actions[:3], ["flush", "flush", "restart"])
+
+    def test_backlog_restart_that_does_not_help_is_not_repeated(self):
+        g = self.guard()
+        actions = []
+        for _ in range(40):
+            self.feed(g, 265, 197)
+            a = g.evaluate()
+            if a:
+                actions.append(a)
+                g.last_action = -1e9
+        self.assertEqual(actions, ["flush", "flush", "restart", "give-up"] + ["flush"] * (len(actions) - 4))
+        # the backlog alone (nothing stuck in mpv) triggers nothing at all any more
+        g.samples.clear()
+        for _ in range(5):
+            self.feed(g, 200, 197)
+            self.assertIsNone(g.evaluate())
 
     def test_60fps_thresholds(self):
         g = self.guard(60)

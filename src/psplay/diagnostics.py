@@ -67,6 +67,8 @@ def list_modes(term: Term) -> int:
     cache = video.ModeCache()
     for d in cards:
         term.header(f"{d.name} ({d.primary.stable_path})")
+        if d.primary.error:
+            term.fail(f"Cannot open {d.primary.node}: {d.primary.error} (see 'psplay --doctor')")
         for m in d.primary.modes:
             r = cache.get(d.stable_id, m)
             if r is None:
@@ -144,7 +146,7 @@ def doctor(term: Term) -> int:
         else:
             term.ok(f"USB link {d.usb.speed_mbps} Mb/s")
     node = d.primary
-    if not os.access(node.node, os.R_OK | os.W_OK):
+    if node.error == devices.PERMISSION_DENIED or not os.access(node.node, os.R_OK | os.W_OK):
         term.fail(f"No permission for {node.node}")
         term.hint("Fix: sudo usermod -aG video $USER (then re-login). Never chmod 777 device nodes.")
         problems += 1
@@ -177,10 +179,11 @@ def doctor(term: Term) -> int:
             term.ok(f"Frames received: {r.frames} ({r.delivered_fps:.1f} fps, {r.decode_errors} decode errors)")
             if r.looks_like_no_signal:
                 term.warn("The picture is a static, uniform image - most likely no HDMI signal")
-                term.hint("Check: PS5 powered on (not in rest mode), HDMI cable seated in the card's HDMI IN port.")
-                term.hint("If the PS5 is on but the picture stays black, disable HDCP on the PS5:")
-                term.hint("  Settings -> System -> HDMI -> Enable HDCP: Off")
-                term.hint("PS5 settings cannot be changed from a USB capture card; this must be done on the console.")
+                term.hint("Check: console powered on (not in rest mode), HDMI cable seated in the card's HDMI IN port.")
+                term.hint("If the console is on but the picture stays black, disable HDCP on it:")
+                term.hint("  PS5: Settings -> System -> HDMI -> Enable HDCP: Off")
+                term.hint("  PS4: Settings -> System -> Enable HDCP: unchecked")
+                term.hint("Console settings cannot be changed from a USB capture card; this must be done on the console.")
                 term.hint("PSPlay never attempts to bypass HDCP.")
             else:
                 term.ok(f"Live picture detected (mean luma {r.luma_mean:.0f}, variation {r.luma_stddev:.0f})")
@@ -215,7 +218,12 @@ def benchmark(term: Term, seconds: float = 10.0) -> int:
         term.plain(f"  {status} {m.label:34s} delivered {r.delivered_fps:5.1f} fps  frames {r.frames:3d}  "
                    f"decode errors {r.decode_errors:3d}  {r.error}")
     cache.save()
-    sel = video.select_mode(d, "default", video.filter_modes(d.primary.modes), cache=cache)
+    try:
+        sel = video.select_mode(d, "default", video.filter_modes(d.primary.modes), cache=cache)
+    except video.ModeError as exc:
+        term.fail(f"No usable capture mode: {exc}")
+        term.hint("Run 'psplay --doctor'.")
+        return 1
     term.rule()
     term.header(f"2. Playback in mpv, {sel.mode.label}, {seconds:g} s each (windowed)")
     mon = display.pick_monitor()

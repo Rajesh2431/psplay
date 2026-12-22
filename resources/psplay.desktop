@@ -7,6 +7,6 @@ Exec=psplay
 Icon=psplay
 Terminal=false
 Categories=AudioVideo;Video;Game;
-Keywords=PS5;PlayStation;capture;HDMI;console;monitor;
+Keywords=PS5;PS4;PlayStation;capture;HDMI;console;monitor;
 StartupWMClass=psplay
 StartupNotify=false

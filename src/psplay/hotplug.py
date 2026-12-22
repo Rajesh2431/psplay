@@ -20,15 +20,25 @@ def wait_for_card(timeout: float | None, match: Callable[[CaptureDevice], bool] 
     """Block until a matching capture card exists (or timeout). Cheap sysfs polling between scans."""
     start = time.monotonic()
     last = None
+    denied_since: float | None = None
     while timeout is None or time.monotonic() - start < timeout:
         snap = _snapshot()
-        if snap != last:
-            last = snap
-            # udev needs a moment to create /dev nodes, symlinks and ACLs after the kernel adds them
-            time.sleep(0.8)
-            for dev in capture_cards():
-                if match(dev):
+        if snap != last or denied_since is not None:
+            if snap != last:
+                last = snap
+                denied_since = None
+                # udev needs a moment to create /dev nodes, symlinks and ACLs after the kernel adds them
+                time.sleep(0.8)
+            found = [d for d in capture_cards() if match(d)]
+            for dev in found:
+                if dev.usable:
                     return dev
+            if not found:
+                denied_since = None
+            elif denied_since is None:
+                denied_since = time.monotonic()
+            elif time.monotonic() - denied_since > 3:
+                return found[0]   # the ACL is not coming: let the caller report the permission problem
         if tick:
             tick(time.monotonic() - start)
         time.sleep(interval)

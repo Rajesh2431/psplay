@@ -51,7 +51,7 @@ def main():
         raise RuntimeError("Headphones selected, but the PSPlay stream route could not be verified.")
     print(f"Output selected: {target.get('description', target['name'])}")
     print("PSPlay audio routed to headphones." if streams else "Start PSPlay to use the selected output.")
-    print("Play audio on the PS5 to check that sound is audible.")
+    print("Play audio on the console to check that sound is audible.")
 
 
 if __name__ == "__main__":

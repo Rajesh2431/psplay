@@ -39,11 +39,16 @@ class SessionLock:
     def acquire(self) -> bool:
         PATHS.runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(PATHS.lock_file, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return False
+        # 'psplay --status' takes a shared lock for an instant; don't mistake that for a session
+        for attempt in range(4):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 3:
+                    os.close(fd)
+                    return False
+                time.sleep(0.05)
         os.ftruncate(fd, 0)
         os.write(fd, str(os.getpid()).encode())
         self.fd = fd
@@ -54,7 +59,7 @@ class SessionLock:
     def release(self) -> None:
         if self.fd is not None:
             PATHS.state_file.unlink(missing_ok=True)
-            PATHS.lock_file.unlink(missing_ok=True)
+            # the lock file itself stays: unlinking it would let two sessions lock different inodes
             os.close(self.fd)
             self.fd = None
 
@@ -71,8 +76,8 @@ def active_session() -> dict | None:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             # we got the lock -> nobody holds it -> stale leftovers
-            fcntl.flock(fd, fcntl.LOCK_UN)
             PATHS.state_file.unlink(missing_ok=True)
+            fcntl.flock(fd, fcntl.LOCK_UN)
             return None
         except BlockingIOError:
             pass
@@ -163,8 +168,9 @@ class Options:
 
 
 class Fatal(Exception):
-    def __init__(self, msg: str, hints: list[str] | None = None, code: int = 1) -> None:
+    def __init__(self, msg: str, hints: list[str] | None = None, code: int = 1, kind: str = "") -> None:
         super().__init__(msg)
+        self.kind = kind
         self.hints = hints or []
         self.code = code
 
@@ -237,7 +243,12 @@ class Session:
         self.last_progress = (time.monotonic(), None)
         self.signal_lost_since: float | None = None
         self.loop_failures = 0
-        self.player_crashes = 0
+        self.loop_started = 0.0
+        self.loop_retry_at = 0.0
+        self.crash_times: list[float] = []
+        self.wait_started = 0.0
+        self.failed_since = 0.0
+        self.started_wall = time.time()
         self.help_until = 0.0
         self.guard = LatencyGuard(30.0)
 
@@ -288,7 +299,6 @@ class Session:
                 self.term.warn(f"PSPlay is already running (pid {st.get('pid') if st else '?'})")
                 self.term.hint("Use 'psplay --stop' or 'psplay --restart'.")
             return 0
-        self.started_wall = time.time()
         self.install_signals()
         try:
             n = audio.cleanup_stale()
@@ -329,7 +339,7 @@ class Session:
         self.dev = dev
         t.ok(f"Capture card detected: {dev.name} (USB {dev.usb.vid}:{dev.usb.pid}, {dev.usb.speed_mbps} Mb/s)" if dev.usb else f"Capture card detected: {dev.name}")
         node = dev.primary
-        if node.error == "permission denied":
+        if node.error == devices.PERMISSION_DENIED:
             raise Fatal(f"Permission denied opening {node.node}",
                         ["Your login session should get access automatically (uaccess).",
                          "Otherwise add yourself to the 'video' group: sudo usermod -aG video $USER, then log in again."])
@@ -349,14 +359,15 @@ class Session:
 
         self.start_player()
         t.rule()
-        t.plain("PS5 display running. Press H in the window for controls, Esc to exit.")
+        t.plain("Console display running. Press H in the window for controls, Esc to exit.")
         return self.main_loop()
 
     def select_mode(self, quiet: bool = False) -> None:
         cands = mode_candidates(self.dev, self.opts)
         if not cands:
             raise Fatal("The requested capture mode is not supported by this card",
-                        ["Run 'psplay --list-modes' to see what the card offers."])
+                        ["Run 'psplay --list-modes' to see what the card offers.",
+                         "'psplay --quality' or 'psplay --performance' picks the best mode that works."])
         probing = (lambda m: self.term.info(f"Verifying {m.label} ...")) if self.opts.debug and not quiet else None
         try:
             self.sel = video.select_mode(self.dev, self.opts.strategy, cands, on_probe=probing)
@@ -369,7 +380,7 @@ class Session:
                 "bandwidth": ["USB bandwidth exhausted: unplug other USB video devices or use another port.",
                               "Try 'psplay --720p'."],
             }.get(exc.kind, ["Reconnect the capture card and run 'psplay --doctor'."])
-            raise Fatal(f"Video initialization failed: {exc}", hints) from None
+            raise Fatal(f"Video initialization failed: {exc}", hints, kind=exc.kind) from None
         if quiet:
             return
         m, r = self.sel.mode, self.sel.result
@@ -412,7 +423,7 @@ class Session:
         if self.sink and self.sink.bluetooth:
             self.term.warn("Bluetooth output adds roughly 100-250 ms of audio latency; wired/speakers are best for gaming")
         if audio.default_sink_muted():
-            self.term.warn("Your system audio output is muted - unmute it to hear the PS5 (PSPlay leaves it unchanged)")
+            self.term.warn("Your system audio output is muted - unmute it to hear the console (PSPlay leaves it unchanged)")
 
     # -- pipeline ------------------------------------------------------------------
     def make_player(self):
@@ -433,7 +444,39 @@ class Session:
         except RuntimeError as exc:
             raise Fatal(f"{self.player.name} failed to start: {exc}",
                         ["Run 'psplay --doctor', or try 'psplay --backend ffplay'."]) from None
-        self.start_pipeline(first=True)
+        try:
+            self.start_pipeline(first=True)
+        except (RuntimeError, OSError) as exc:
+            if not self.player_gone():
+                raise Fatal(f"{self.player.name} did not accept the video stream: {exc}",
+                            ["See ~/.local/state/psplay/mpv.log"]) from None
+            log.info("player closed during startup (%s)", exc)
+
+    def player_gone(self) -> bool:
+        """True once the player process has exited (mpv closes its IPC slightly before that)."""
+        if self.player.proc is None:
+            return True
+        try:
+            self.player.proc.wait(3)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    def relaunch_player(self) -> None:
+        try:
+            self.player.start()
+            self.start_pipeline()
+        except (RuntimeError, OSError) as exc:
+            if self.player.alive and not self.player_gone():
+                raise Fatal(f"{self.player.name} could not be restarted: {exc}",
+                            ["See ~/.local/state/psplay/mpv.log"]) from None
+            log.warning("player went away while restarting: %s", exc)
+
+    def count_crash(self, rc: int) -> None:
+        now = time.monotonic()
+        self.crash_times = [t for t in self.crash_times if now - t < 600] + [now]
+        if len(self.crash_times) > 3:
+            raise Fatal(f"{self.player.name} keeps crashing (exit {rc})", ["See ~/.local/state/psplay/mpv.log"])
 
     def start_pipeline(self, first: bool = False) -> bool:
         self.player.load(self.dev.primary.stable_path, self.sel.mode)
@@ -455,6 +498,7 @@ class Session:
             self.loop.source = self.source
             try:
                 self.loop.start()
+                self.loop_started = time.monotonic()
             except RuntimeError as exc:
                 self.term.warn(f"Audio routing failed: {exc}")
                 self.osd("Audio routing failed - video only")
@@ -479,44 +523,71 @@ class Session:
         self.restart_times = [t for t in self.restart_times if now - t < 120]
         return len(self.restart_times) < 5
 
+    def enter_failed(self, message: str) -> None:
+        """Not final: periodic() keeps watching the card and retries by itself."""
+        self.state = "failed"
+        self.failed_since = time.monotonic()
+        self.osd(f"{message} - retrying soon (R: retry now, Esc: quit)", 6000)
+        self.write_state()
+
+    def pause(self, seconds: float) -> bool:
+        """Sleep, but return False at once if the user quits meanwhile."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.stop_requested or (self.player.ipc and not self.player.alive):
+                return False
+            time.sleep(0.1)
+        return not self.stop_requested
+
     def restart_pipeline(self, reason: str) -> None:
         if not self.can_restart():
-            self.state = "failed"
-            self.osd("Capture keeps failing - press R to retry, Esc to quit", 8000)
-            self.term.warn(f"Too many restarts ({reason}); waiting for you to press R")
-            self.write_state()
+            self.term.warn(f"Too many restarts ({reason}); retrying later, or press R")
+            self.enter_failed("Capture keeps failing")
             return
         delay = min(2 ** len(self.restart_times), 8) if self.restart_times else 0
         self.restart_times.append(time.monotonic())
         log.info("restarting pipeline (%s), backoff %ss", reason, delay)
         self.osd(f"Restarting capture ({reason})...")
         self.stop_pipeline()
-        time.sleep(delay)
-        if not devices.device_present(self.dev):
+        if not self.pause(delay):
+            return
+        # look the card up first: after a replug the old port and /dev/videoN may be gone for good
+        if not self.refresh_device():
             self.enter_waiting()
             return
         try:
-            self.refresh_device()
             self.select_mode(quiet=True)
             self.start_pipeline()
         except Fatal as exc:
             log.warning("restart failed: %s", exc)
-            self.state = "failed"
-            self.osd(f"{exc} - press R to retry", 6000)
-            self.write_state()
+            if exc.kind == "disconnected":
+                self.enter_waiting()
+            else:
+                self.enter_failed("Capture could not be restarted")
+        except (RuntimeError, OSError) as exc:
+            # usually the user closed the window during the restart; main_loop handles the exit
+            log.info("player unavailable during restart: %s", exc)
+            if not self.player_gone():
+                self.enter_failed("Capture could not be restarted")
 
-    def refresh_device(self) -> None:
-        """Re-resolve the same physical card (its /dev/videoN may have changed)."""
-        for d in devices.capture_cards():
-            if d.location_id == self.dev.location_id or d.stable_id == self.dev.stable_id:
-                self.dev = d
-                break
+    def refresh_device(self) -> bool:
+        """Re-resolve the same physical card (its port and /dev/videoN may have changed)."""
+        found = devices.find_again(self.dev)
+        if not found:
+            return False
+        self.dev = found
+        self.refresh_source()
+        return True
+
+    def refresh_source(self) -> None:
         if self.source and not self.opts.no_audio and not self.opts.audio_device:
             new = audio.find_source(self.dev)
             self.source = new if new and new.node_name else self.source
 
     def enter_waiting(self) -> None:
         self.stop_pipeline()
+        if self.state == "waiting":
+            return   # still the same outage: keep the original deadline
         self.state = "waiting"
         self.wait_started = time.monotonic()
         self.term.warn("Capture card disconnected - waiting for it to come back")
@@ -607,18 +678,20 @@ class Session:
         last_slow = 0.0
         last_sink = self.sink.name if self.sink else None
         while not self.stop_requested:
-            if not self.player.alive:
+            # ffplay has no idle window: while waiting for the card there is no process at all
+            idle = self.player.name == "ffplay" and self.player.proc is None and self.state in ("waiting", "failed")
+            if not self.player.alive and not idle:
                 rc = self.player.proc.returncode if self.player.proc else 0
-                if rc in (0, None) or self.player.name == "ffplay":
+                if rc in (0, None):
                     log.info("player exited (rc=%s)", rc)
                     return 0
-                self.player_crashes += 1
-                if self.player_crashes > 3:
-                    raise Fatal(f"{self.player.name} keeps crashing (exit {rc})", ["See ~/.local/state/psplay/mpv.log"])
+                if self.player.name == "ffplay" and not devices.device_present(self.dev):
+                    self.enter_waiting()
+                    continue
+                self.count_crash(rc)
                 self.term.warn(f"{self.player.name} crashed (exit {rc}); restarting")
                 self.stop_pipeline()
-                self.player.start()
-                self.start_pipeline()
+                self.relaunch_player()
                 continue
             try:
                 events = self.player.ipc.poll_events(0.25) if self.player.ipc else (time.sleep(0.25) or [])
@@ -630,10 +703,10 @@ class Session:
                     self.player.proc.wait(3)
                 except subprocess.TimeoutExpired:
                     log.warning("player alive without IPC; restarting it")
+                    self.count_crash(-1)
                     self.player.stop()
                     self.player.proc = None
-                    self.player.start()
-                    self.start_pipeline()
+                    self.relaunch_player()
                 continue
             for ev in events:
                 name = ev.get("event")
@@ -687,33 +760,52 @@ class Session:
     def check_latency(self) -> None:
         if self.state != "playing" or not (self.player and self.player.ipc):
             return
+        st = self.guard.stats()   # before evaluate(), which clears the window when it acts
+        ages = f"frame age {st[0]:.0f} ms, transport {st[1]:.0f} ms" if st else "no samples"
         action = self.guard.evaluate()
         if action == "flush":
-            log.info("latency guard: stale frames queued; flushing player buffers (flush #%d)", self.guard.flushes)
+            log.info("latency guard: stale frames queued; flushing player buffers (flush #%d; %s)",
+                     self.guard.flushes, ages)
             try:
                 self.player.ipc.command("drop-buffers")
             except (RuntimeError, TimeoutError, ConnectionError, OSError) as exc:
                 log.warning("drop-buffers failed: %s", exc)
         elif action == "restart":
-            log.warning("latency guard: capture backlog persists; restarting pipeline")
+            if not self.can_restart():
+                return   # late video is better than no video
+            log.warning("latency guard: capture backlog persists; restarting pipeline (%s)", ages)
             self.restart_pipeline("capture backlog")
+        elif action == "give-up":
+            log.warning("latency guard: restarting did not cure the backlog; leaving playback alone for %d min (%s)",
+                        self.guard.SUPPRESS_S // 60, ages)
 
     def periodic(self, now: float) -> None:
         if self.state == "waiting":
-            if devices.device_present(self.dev) or any(c.stable_id == self.dev.stable_id for c in devices.capture_cards()):
-                time.sleep(0.8)  # let udev finish symlinks/ACLs
-                self.term.ok("Capture card reconnected")
-                self.restart_times.clear()
-                self.restart_pipeline("reconnected")
-            elif now - self.wait_started > self.cfg.reconnect_timeout_s:
+            if now - self.wait_started > self.cfg.reconnect_timeout_s:
                 self.osd("Capture card did not come back - exiting", 2500)
                 time.sleep(2)
                 raise Fatal("Capture card was not reconnected in time", ["Run 'psplay' again once it is plugged in."])
+            if devices.find_again(self.dev):
+                time.sleep(0.8)  # let udev finish symlinks/ACLs
+                self.restart_times.clear()
+                self.restart_pipeline("reconnected")
+                if self.state == "playing":
+                    self.term.ok("Capture card reconnected")
             return
-        if self.state != "playing":
+        if self.state not in ("playing", "failed"):
             return
         if not devices.device_present(self.dev):
             self.enter_waiting()
+            return
+        if self.state == "failed":
+            pos = self.player.ipc.get("time-pos") if self.player.ipc else None
+            if pos is not None and self.last_progress[1] is not None and pos != self.last_progress[1]:
+                log.info("frames are flowing again")
+                self.state = "playing"
+                self.last_progress = (now, pos)
+                self.write_state()
+            elif now - self.failed_since > 10 and self.can_restart():
+                self.restart_pipeline("automatic retry")
             return
         # stall detection: frames stopped although the card is still attached
         if self.player.ipc:
@@ -724,16 +816,23 @@ class Session:
             elif now - t0 > 6:
                 self.restart_pipeline("no frames for 6 s")
                 return
-        if self.loop and not self.loop.alive and self.source:
+        if self.loop and self.loop.alive:
+            if self.loop_failures and now - self.loop_started > 60:
+                self.loop_failures = 0
+        elif self.loop and self.source and now >= self.loop_retry_at:
             self.loop_failures += 1
-            if self.loop_failures <= 5:
-                log.warning("audio loopback died; restarting")
-                try:
-                    self.loop.start()
-                except RuntimeError as exc:
-                    log.warning("loopback restart failed: %s", exc)
-            elif self.loop_failures == 6:
-                self.osd("Audio keeps failing - continuing video-only", 4000)
+            log.warning("audio loopback died; restarting")
+            if self.loop_failures == 6:
+                self.osd("Audio keeps failing - video continues, retrying every 30 s", 4000)
+            if self.loop_failures > 5:
+                self.loop_retry_at = now + 30
+            self.refresh_source()   # the PipeWire node may have been recreated
+            self.loop.source = self.source
+            try:
+                self.loop.start()
+                self.loop_started = now
+            except RuntimeError as exc:
+                log.warning("loopback restart failed: %s", exc)
 
     # -- teardown ---------------------------------------------------------------------------
     def shutdown(self) -> None:

@@ -8,6 +8,7 @@ import logging
 import os
 import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -199,7 +200,7 @@ class Loopback:
             f"audio.rate = {src.rate} }}"
         )
         playback_props = (
-            "{ node.description = \"PS5 (PSPlay)\" media.role = \"Game\" application.name = \"PSPlay\" "
+            "{ node.description = \"Console (PSPlay)\" media.role = \"Game\" application.name = \"PSPlay\" "
             "application.id = \"psplay\" state.restore-props = false state.restore-target = false }"
         )
         cmd = ["pw-loopback", "-n", self.name, "-g", self.name, "-c", str(src.channels),
@@ -207,13 +208,24 @@ class Loopback:
         if self.delay_ms:
             cmd += ["-d", f"{self.delay_ms / 1000:.3f}"]
         log.info("starting loopback: %s", cmd)
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.PIPE, preexec_fn=_set_pdeathsig)
+        # a file, not a pipe: nobody reads stderr during play, and a full pipe would block the audio
+        errfile = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=errfile, preexec_fn=_set_pdeathsig)
+            self._wait_ready(errfile)
+        except OSError as exc:
+            raise RuntimeError(f"cannot run pw-loopback: {exc}") from exc
+        finally:
+            errfile.close()
+
+    def _wait_ready(self, errfile) -> None:
         # wait until the playback node appears, then apply volume/mute
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             if not self.alive:
-                err = self.proc.stderr.read().decode(errors="replace") if self.proc.stderr else ""
+                errfile.seek(0)
+                err = errfile.read().decode(errors="replace")
                 raise RuntimeError(f"pw-loopback exited: {err.strip()[:300]}")
             if self.playback_id() is not None:
                 self.apply_volume()
@@ -253,8 +265,11 @@ class Loopback:
         nid = self.playback_id()
         if nid is None:
             return
-        subprocess.run(["wpctl", "set-volume", str(nid), f"{self.volume / 100:.2f}"], capture_output=True, timeout=3)
-        subprocess.run(["wpctl", "set-mute", str(nid), "1" if self.muted else "0"], capture_output=True, timeout=3)
+        try:
+            subprocess.run(["wpctl", "set-volume", str(nid), f"{self.volume / 100:.2f}"], capture_output=True, timeout=3)
+            subprocess.run(["wpctl", "set-mute", str(nid), "1" if self.muted else "0"], capture_output=True, timeout=3)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("could not set stream volume: %s", exc)
 
     def set_delay(self, delay_ms: int) -> None:
         self.delay_ms = max(0, min(delay_ms, 1000))
