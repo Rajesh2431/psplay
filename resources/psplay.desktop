@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=PSPlay
+GenericName=Console Capture Monitor
+Comment=Low-latency fullscreen display for a console on a USB HDMI capture card
+Exec=psplay
+Icon=psplay
+Terminal=false
+Categories=AudioVideo;Video;Game;
+Keywords=PS5;PlayStation;capture;HDMI;console;monitor;
+StartupWMClass=psplay
+StartupNotify=false

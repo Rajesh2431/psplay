@@ -1,0 +1,33 @@
+#compdef psplay
+_arguments \
+  '--windowed[launch in a normal window]' \
+  '(--quality)--performance[prioritise frame rate]' \
+  '(--performance)--quality[prioritise resolution]' \
+  '(--720p --resolution)--1080p[request a 1080p mode]' \
+  '(--1080p --resolution)--720p[request a 720p mode]' \
+  '(--1080p --720p)--resolution[request a resolution]:WxH:' \
+  '--fps[capture frame rate]:fps:' \
+  '--format[pixel format]:format:(MJPEG YUYV NV12 UYVY)' \
+  '--no-audio[video only]' \
+  '--wait=-[wait for the capture card]::seconds:' \
+  '--select[choose between capture cards]' \
+  '--device[video device]:device:_files -W /dev/v4l/by-id' \
+  '--audio-device[PipeWire source node]:node:' \
+  '--monitor[monitor name]:monitor:' \
+  '--backend[playback backend]:backend:(mpv ffplay)' \
+  '--hwdec[mpv hwdec]:api:(no vaapi auto)' \
+  '--audio-latency[audio latency ms]:ms:' \
+  '--audio-delay[audio delay ms]:ms:' \
+  '--list-devices[list capture devices]' \
+  '--list-modes[list capture modes]' \
+  '--doctor[diagnose problems]' \
+  '--benchmark[measure performance]' \
+  '--status[show session status]' \
+  '--restart[restart running session]' \
+  '--stop[stop running session]' \
+  '--reset[reset preferences]' \
+  '--uninstall[remove PSPlay]' \
+  '--debug[verbose logging]' \
+  '--no-color[disable colours]' \
+  '--version[show version]' \
+  '(- *)'{-h,--help}'[show help]'
